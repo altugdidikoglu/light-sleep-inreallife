@@ -1,0 +1,1272 @@
+---
+title: "Light Exposure and Sleep Architecture in Real-World Settings"
+author: |
+  Altug Didikoglu  
+  Burcu Gemici  
+  Sena Gulsum Akgun 
+date: "`r Sys.Date()`"
+output:
+  rmdformats::readthedown:
+    code_folding: hide
+---
+
+# 1. Setup
+
+```{r setup, include=FALSE}
+rm(list = ls()) 
+Sys.setlocale("LC_ALL", "en_US.UTF-8")
+
+# Global Knitr Options 
+knitr::opts_chunk$set(
+  echo = TRUE,          
+  warning = FALSE, 
+  message = FALSE,
+  comment = "#>",       
+  fig.path = "figures/",
+  fig.width = 8,
+  fig.height = 5
+)
+# Libraries
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(
+  # Modeling & stats
+  lme4, lmerTest, broom.mixed, parameters, effectsize,
+  
+  # Data manipulation
+  dplyr, tidyr, data.table, tibble, stringr, lubridate, zoo, purrr,
+  
+  # Visualization & tables
+  ggplot2, kableExtra, knitr,
+  
+  # Domain specific (circadian/light)
+  suncalc
+)
+
+# Data Import
+# Fitbit Objective Sleep Data
+load("data/sleep_fitbit.RData")
+fitbit_vars <- c(
+  "sleepDuration", "sleepEfficiency", "sleepTime", "wakeTime",
+  "wakeCount", "wakeMinute", "deepPerc", "remPerc", "lightPerc",
+  "deepCons", "deepRatiodiff", "remLatency"
+)
+sleep_fitbit <- sleep_fitbit_final
+rm(sleep_fitbit_final)
+
+# Diary Subjective Sleep Data
+load("data/sleep_diary.RData")
+diary_vars <- c("sleepDuration", "sleepEfficiency", "sleepTime", "wakeTime")
+sleep_diary <- sleep_diary_final
+rm(sleep_diary_final)
+
+
+# Baseline & Clinical Data
+load("data/baseline_data.RData")
+baseline_cols <- c(
+  "Id", "age", "sex", "employ", "health", "smoke_base",
+  "sleep_disorder", "neuropsych_disorder", "brain_disorder", "eye_disorder",
+  "MSFsc", "PROMIS_SLP_DIST", "PROMIS_SLP_IMP", "psqi"
+)
+baseline_data <- baseline_data_final
+rm(baseline_data_final)
+
+baseline_data <- baseline_data %>% 
+  select(all_of(baseline_cols))
+
+# Light Exposure Data
+load("data/light_data.RData")
+light_data <- light_data_final
+rm(light_data_final)
+
+# List for results
+model_results_tables <- list()
+```
+
+## 1.1 Data processing
+
+### 1.1.1 Covarietes
+
+```{r}
+# Photoperiod calculation
+sun_times <- getSunlightTimes(
+  date = as.Date(sleep_fitbit$endTime),
+  lat = 53.48,
+  lon = -2.25,
+  keep = c("dawn", "dusk")
+) %>%
+  mutate(
+    photoperiod = as.numeric(difftime(dusk, dawn, units = "hours"))
+  )
+
+# Daily covariates
+daily_covariates <- sleep_fitbit %>%
+  left_join(baseline_data %>% select(Id, MSFsc, age, sex), by = "Id") %>%
+  bind_cols(sun_times %>% select(photoperiod)) %>%
+  mutate(
+    weekend_logic = lubridate::wday(endTime, week_start = 1) %in% c(6, 7),
+    weekend = factor(ifelse(weekend_logic, "Weekend", "Weekday"), 
+                     levels = c("Weekend", "Weekday")),
+
+    sex = factor(sex, levels = c("Female", "Male")),
+    
+    age_group = case_when(
+      age %in% c("18 - 25", "26 - 30") ~ "Below 30",
+      age %in% c("31 - 35", "36 - 40", "41 - 45", "46 - 50", "51 - 55", "Over 65") ~ "Over 30",
+      TRUE ~ as.character(age)
+    ),
+    age = factor(age_group, levels = c("Below 30", "Over 30")),
+    
+    MSFsc = as.numeric(MSFsc)
+  ) %>%
+  select(Id, yday4, weekend, sex, age, MSFsc, photoperiod)
+
+# Weekly covariates
+weekly_covariates <- daily_covariates %>%
+  group_by(Id) %>%
+  summarize(
+    sex = first(sex),
+    age = first(age),
+    MSFsc = first(MSFsc),
+    photoperiod = mean(photoperiod, na.rm = TRUE), # Mean photoperiod for that week
+    .groups = "drop"
+  )
+
+rm(sun_times)
+```
+
+### 1.1.2 Sleep perception data
+
+```{r}
+# Merge datasets by Id and yday4
+sleep_perception_data <- inner_join(
+  sleep_diary, 
+  sleep_fitbit, 
+  by = c("Id", "yday4"),
+  suffix = c("_diary", "_fitbit")
+)
+
+# Compute perception differences (diary - fitbit)
+sleep_perception_data <- sleep_perception_data %>%
+  mutate(
+    sleepDuration_diff = sleepDuration_diary - sleepDuration_fitbit,
+    sleepEfficiency_diff = sleepEfficiency_diary - sleepEfficiency_fitbit
+  ) %>%
+  select(
+    Id, yday4, 
+    sleepDuration_diff, sleepEfficiency_diff, 
+  )
+
+perception_vars <- c("sleepDuration_diff","sleepEfficiency_diff")
+
+# Take absolute value of sleep perception differences
+sleep_perception_abs_data <- sleep_perception_data %>%
+  mutate(across(all_of(perception_vars), abs))
+
+# Save data
+save(sleep_perception_data, file = "data/sleep_perception_data.Rdata")
+```
+
+### 1.1.3 Light daily data
+
+```{r}
+# Duration Above 250 Lux (minutes)
+tat_daily_data <- 
+  light_data |> 
+  group_by(Id, yday4) |> 
+  summarize(
+    TAT250 = as.numeric(LightLogR::duration_above_threshold(
+      Light.vector = MEDI,
+      Time.vector = Datetime,
+      threshold = 250
+    )) / 60,
+    .groups = "drop"
+  )
+
+# Last Timing Above
+timing_daily_data <- light_data |>
+  group_by(Id, yday4) |>
+  summarize(
+    timing_1000 = LightLogR::timing_above_threshold(MEDI, Datetime, threshold = 1000, as.df = TRUE),
+    timing_1 = LightLogR::timing_above_threshold(MEDI, Datetime, threshold = 1, as.df = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    datetime1000last = timing_1000$last_timing_above_1000,
+    datetime1last = timing_1$last_timing_above_1
+  ) |>
+  select(-starts_with("timing_")) |>
+  mutate(
+    time1000last = {
+  h <- lubridate::hour(datetime1000last) +
+       lubridate::minute(datetime1000last) / 60 +
+       lubridate::second(datetime1000last) / 3600
+  ifelse(h < 4, h + 24, h)
+  },
+  time1last = {
+  h <- lubridate::hour(datetime1last) +
+       lubridate::minute(datetime1last) / 60 +
+       lubridate::second(datetime1last) / 3600
+  ifelse(h < 4, h + 24, h)
+  }
+  ) |>
+  select(-starts_with("datetime")) 
+
+# Presleep3hr mean
+presleep3hr_data <- light_data |>
+  left_join(sleep_fitbit |> select(Id, yday4, startTime), by = c("Id", "yday4"))
+presleep3hr_data <- presleep3hr_data |>
+  filter(
+    Datetime >= (startTime - hours(3)) &
+    Datetime <= startTime
+  )
+presleep3hr_data <- presleep3hr_data |>
+  group_by(Id, yday4) |>
+  summarize(
+    presleep3hr = MEDI |>
+      LightLogR::log_zero_inflated(offset = 0) |>
+      mean(na.rm = TRUE) |>
+      LightLogR::exp_zero_inflated(offset = 0),
+    presleep3hrCat = ifelse(
+      MEDI |>
+        LightLogR::log_zero_inflated(offset = 0) |>
+        mean(na.rm = TRUE) |>
+        LightLogR::exp_zero_inflated(offset = 0) > 10,
+      1, 0
+    ),
+     .groups = "drop"
+  )
+
+# Sleep period mean
+sleep_period_data <- light_data |>
+  left_join(sleep_fitbit |> select(Id, yday4, startTime, endTime), by = c("Id", "yday4"))
+sleep_period_data <- sleep_period_data |>
+  filter(
+    Datetime >= startTime & Datetime <= endTime
+  )
+sleep_period_data <- sleep_period_data |>
+  group_by(Id, yday4) |>
+  summarize(
+    sleepPeriodave = MEDI |>
+      LightLogR::log_zero_inflated(offset = 0) |>
+      mean(na.rm = TRUE) |>
+      LightLogR::exp_zero_inflated(offset = 0),
+    .groups = "drop"
+  )
+
+# Merge 
+light_daily_data <- tat_daily_data %>%
+  full_join(timing_daily_data, by = c("Id", "yday4")) %>%
+  full_join(presleep3hr_data, by = c("Id", "yday4")) %>%
+  full_join(sleep_period_data, by = c("Id", "yday4"))
+
+# Set up variables
+daily_light_vars_all <- c("TAT250","time1000last",
+                      "time1last","presleep3hr","presleep3hrCat","sleepPeriodave")
+daily_light_vars <- c("TAT250","time1000last",
+                      "time1last","presleep3hr","sleepPeriodave")
+
+# Save data
+save(light_daily_data, file = "data/light_daily_data.RData")
+```
+
+### 1.1.4 Light weekly data
+
+```{r}
+# Avg Duration Above 250 Lux
+tat_weekly_data <- tat_daily_data |> 
+  group_by(Id) |> 
+  summarize(
+    TAT250 = mean(TAT250, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Avg Last Timing Above
+timing_weekly_data <- timing_daily_data |> 
+  group_by(Id) |> 
+  summarize(
+    time1000lastave = mean(time1000last, na.rm = TRUE),
+    time1lastave = mean(time1last, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# M10, L5, IS, IV 
+calculate_week_vars_tidy <- function(data) {
+  # Preprocess
+  data <- data %>%
+    mutate(
+      dec_time = hour(Datetime) + minute(Datetime)/60 + second(Datetime)/3600,
+      hour = floor(dec_time),
+      hours = floor(dec_time) + 24*(as.numeric(as.factor(date(Datetime))) - 1)) %>%
+    group_by(Id) %>%
+    ungroup()
+  # Compute summaries
+  data <- data %>%
+    group_by(Id, hours) %>%
+    mutate(Xi = mean(logMEDI, na.rm = TRUE), .groups = "drop")
+  data <- data %>%
+    group_by(Id, hour) %>%
+    mutate(Xh = mean(logMEDI, na.rm = TRUE), .groups = "drop")
+  data <- data %>%
+    group_by(Id) %>%
+    mutate(X = mean(Xi, na.rm = TRUE), .groups = "drop")
+  # Compute IS and IV 
+  data <- data %>%
+    group_by(Id) %>%
+    mutate(
+   IS = (length(unique(hours)) * sum((Xh[!duplicated(hour)] - unique(X))^2, na.rm = T)) /
+        (length(unique(hour)) * sum((Xi[!duplicated(hours)] - unique(X))^2, na.rm = T)), 
+   IV = (length(unique(hours)) * sum((diff(Xi[!duplicated(hours)]))^2, na.rm = T)) /
+        ((length(unique(hours))-1) * sum((Xi[!duplicated(hours)] - unique(X))^2, na.rm = T))) %>%  ungroup()
+  # M10 / L5
+  data <- data %>%
+    group_by(Id) %>%
+    mutate(
+      M10 = max(rollapply(
+                           c(tail(Xh[!duplicated(hour)],9), Xh[!duplicated(hour)]), 
+                           10, FUN=mean, fill = NA, align = c("right")), na.rm = T),
+      L5 = min(rollapply(
+                           c(tail(Xh[!duplicated(hour)],4), Xh[!duplicated(hour)]), 
+                           5, FUN=mean, fill = NA, align = c("right")), na.rm = T)  
+                       ) %>%  ungroup()
+  return(data)
+}
+
+weekly_metrics <- calculate_week_vars_tidy(light_data)
+weekly_metrics <- weekly_metrics[!duplicated(weekly_metrics$Id), c("Id", "IS", "IV", "M10", "L5")]
+
+# Merge
+light_weekly_data <- tat_weekly_data %>%
+  full_join(timing_weekly_data, by = "Id") %>%
+  full_join(weekly_metrics , by = "Id") 
+
+# Set up variables
+weekly_light_vars <- c("TAT250","time1000lastave","time1lastave","IS",                      "IV","M10","L5")
+
+# Save data 
+save(light_weekly_data, file = "data/light_weekly_data.RData")
+
+rm(tat_daily_data, timing_daily_data,
+   presleep3hr_data, sleep_period_data,
+   weekly_metrics, tat_weekly_data, timing_weekly_data)
+```
+
+### 1.1.5 Modified Sleep Regularity Index (SRI)
+
+```{r}
+# Create 1440-minute binary vector for a given day (sleep:1, wake:0)
+create_daily_vector <- function(start, end) {
+  
+  if(end < start){
+    end <- end + days(1)
+  }
+  
+  day_start <- floor_date(start, "day")
+  minutes_seq <- seq(day_start, day_start + minutes(1439), by = "1 min")
+  
+  as.integer(minutes_seq >= start & minutes_seq < end)
+}
+
+# SRI calculation 
+calculate_sri <- function(df_person){
+  
+  df_person <- df_person %>% arrange(startTime)
+  
+  n_days <- nrow(df_person)
+  if(n_days < 2) return(NA)
+  
+  # Build matrix: days x 1440 minutes
+  mat <- map2(df_person$startTime,
+              df_person$endTime,
+              create_daily_vector) %>%
+    do.call(rbind, .)
+  
+  # Compare consecutive day pairs
+  agreements <- c()
+  
+  for(i in 1:(n_days - 1)){
+    same_minutes <- mean(mat[i, ] == mat[i + 1, ])
+    agreements <- c(agreements, same_minutes)
+  }
+  
+  mean(agreements) * 100
+}
+
+# Add sleep regularity index variable to the sleep_fitbit dataset
+sleep_fitbit <- sleep_fitbit %>%
+  group_by(Id) %>%
+  group_modify(~{
+    sri_value <- calculate_sri(.x)
+    .x$SRI <- sri_value
+    .x
+  }) %>%
+  ungroup()
+
+rm(sri_data)
+```
+
+
+## 1.2 Statistical analysis & reporting functions
+
+### 1.2.1 Formatting functions
+
+```{r}
+# -----------------------------------------------------
+# Formats numeric values: 
+# - Whole numbers (integers) stay whole (no .000)
+# - Tiny numbers (< 0.01) get scientific notation
+# - Everything else gets 3 decimal places
+# -----------------------------------------------------
+apply_numeric_format <- function(x) {
+  ifelse(is.na(x), NA,
+    ifelse(x == 0, "0",
+      ifelse(x %% 1 == 0, as.character(as.integer(x)),
+        ifelse(abs(x) < 1e-2,
+          formatC(x, format = "e", digits = 2),
+          formatC(x, format = "f", digits = 3)
+        )
+      )
+    )
+  )
+}
+
+# -----------------------------------------------------
+# Prepares data for table display:
+# - Formats numeric columns using format_number
+# - Colors significant p-values red and bolds them
+# -----------------------------------------------------
+prepare_stats_for_display <- function(df, stat_columns) {
+  df %>%
+    mutate(
+      across(all_of(stat_columns), apply_numeric_format),
+      p.value = cell_spec(
+        apply_numeric_format(p_raw),
+        color = ifelse(p_raw < 0.05, "red", "black"),
+        bold  = p_raw < 0.05
+      ),
+      p.adjusted = cell_spec(
+        apply_numeric_format(p_adj_raw),
+        color = ifelse(p_adj_raw < 0.05, "red", "black"),
+        bold  = p_adj_raw < 0.05
+      )
+    )
+}
+
+# -----------------------------------------------------
+# Applies consistent styling to report tables:
+# - HTML formatting with scroll box
+# - Custom headers and font (Cambria)
+# - Alternating row colors and hover effects
+# -----------------------------------------------------
+render_kable_theme <- function(kable_input, title, col_names) {
+  kable_input %>%
+    kable("html", escape = FALSE, align = "c", col.names = col_names) %>%
+    kable_styling(
+      bootstrap_options = c("striped", "hover", "condensed"),
+      full_width = TRUE
+    ) %>%
+    kable_paper(full_width = TRUE, html_font = "Cambria") %>%
+    add_header_above(setNames(length(col_names), title),
+                     bold = TRUE, font_size = 16, align = "center")
+}
+```
+
+### 1.2.2 Linear mix model function
+
+```{r}
+# -----------------------------------------------------
+# Linear Mixed Model (LMM) Report:
+# - Fits random intercept model (1 | Id)
+# - Extracts standardized beta and partial η²
+# - Applies global BH correction
+# - Prints formatted HTML table
+# -----------------------------------------------------
+run_lmm_report <- function(outputs, predictors, data, title, covariates = NULL, multivariate = FALSE) {
+  
+  out <- list()
+  is_adj    <- !is.null(covariates)
+  covar_str <- if (is_adj) paste("+", paste(covariates, collapse = " + ")) else ""
+  
+  for (output in outputs) {
+    if (multivariate) {
+      # Multivariate loop, fit one model for all predictors
+      formula_mod <- as.formula(paste(output, "~", paste(predictors, collapse = " + "), covar_str, "+ (1 | Id)"))
+      model <- lmer(formula_mod, data = data, REML = FALSE,
+                    control = lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+      
+      model_tidy <- broom.mixed::tidy(model, effects = "fixed")
+      std_params <- parameters::standardize_parameters(model, method = "basic")
+      anova_tab  <- as.data.frame(anova(model))
+      
+      for (predictor in predictors) {
+        match_idx <- grep(paste0("^", predictor), model_tidy$term)
+        if(length(match_idx) > 0) {
+          std_est  <- std_params$Std_Coef[grep(paste0("^", predictor), std_params$Parameter)]
+          row_idx  <- grep(paste0("^", predictor), rownames(anova_tab))
+          eta2_val <- effectsize::F_to_eta2(anova_tab$`F value`[row_idx], anova_tab$NumDF[row_idx], anova_tab$DenDF[row_idx])$Eta2_partial[1]
+          
+          out[[paste(output, predictor, sep = "_")]] <- model_tidy[match_idx, ] %>%
+            mutate(response_variable = output, predictor_variable = predictor, std.estimate = std_est[1], eta2 = eta2_val) %>%
+            select(response_variable, predictor_variable, estimate, std.error, statistic, std.estimate, eta2, p.value)
+        }
+      }
+    } else {
+      # Bivariate loop, different model for each predictor
+      for (predictor in predictors) {
+        # Fit Model
+        formula_mod <- as.formula(paste(output, "~", predictor, covar_str, "+ (1 | Id)"))
+        model <- lmer(
+          formula_mod,
+          data = data,
+          REML = FALSE,
+          control = lmerControl(
+            optimizer = "bobyqa",
+            optCtrl = list(maxfun = 2e5)
+          )
+        )
+        
+        # Extract Statistics
+        model_tidy <- broom.mixed::tidy(model, effects = "fixed")
+        
+
+        match_idx <- grep(paste0("^", predictor), model_tidy$term)
+        
+        if(length(match_idx) > 0) {
+          std_params <- parameters::standardize_parameters(model, method = "basic")
+          std_est    <- std_params$Std_Coef[grep(paste0("^", predictor), std_params$Parameter)]
+          
+          anova_tab <- as.data.frame(anova(model))
+          row_idx   <- grep(paste0("^", predictor), rownames(anova_tab))
+          
+          eta2_val <- effectsize::F_to_eta2(
+            anova_tab$`F value`[row_idx],
+            anova_tab$NumDF[row_idx],
+            anova_tab$DenDF[row_idx]
+          )$Eta2_partial[1]
+          
+          # Store Results
+          out[[paste(output, predictor, sep = "_")]] <-
+            model_tidy[match_idx, ] %>%
+            mutate(
+              response_variable  = output,
+              predictor_variable = predictor,
+              std.estimate = std_est[1],
+              eta2         = eta2_val
+            ) %>%
+            select(response_variable, predictor_variable,
+                   estimate, std.error, statistic,
+                   std.estimate, eta2, p.value)
+        }
+      }
+    }
+  }
+  
+  # Global Processing
+  res_df <- bind_rows(out) %>%
+    arrange(p.value) %>%
+    mutate(
+      p.adjusted = p.adjust(p.value, method = "BH"),
+      p_raw      = p.value,
+      p_adj_raw  = p.adjusted
+    )
+  
+  # Render Table
+  col_labels <- c("Response", "Predictor", "Estimate", "SE", "t", "Std β", "η²", "p", "p (adj)")
+  stat_cols  <- c("estimate", "std.error", "statistic", "std.estimate", "eta2")
+
+  res_df %>%
+    prepare_stats_for_display(stat_columns = stat_cols) %>%
+    select(response_variable, predictor_variable, all_of(stat_cols), p.value, p.adjusted) %>%
+    render_kable_theme(title = title, col_names = col_labels) %>%
+    print()
+  
+  return(invisible(res_df))
+}
+```
+
+### 1.2.3 Linear model function
+
+```{r}
+# -----------------------------------------------------
+# Linear Model (LM) Report:
+# - Fits standard linear regression
+# - Extracts standardized beta and adjusted R²
+# - Applies global BH correction
+# - Prints formatted HTML table
+# -----------------------------------------------------
+run_lm_report <- function(outputs, predictors, data, title, covariates = NULL, multivariate = FALSE) {
+  
+  out <- list()
+  is_adj    <- !is.null(covariates)
+  covar_str <- if (is_adj) paste("+", paste(covariates, collapse = " + ")) else ""
+  
+  for (output in outputs) {
+    if (multivariate) {
+      # Multivariate loop
+      formula_mod <- as.formula(paste(output, "~", paste(predictors, collapse = " + "), covar_str))
+      model <- lm(formula_mod, data = data)
+      model_tidy <- broom::tidy(model)
+      std_params <- parameters::standardize_parameters(model, method = "basic")
+      adj_r2_val <- summary(model)$adj.r.squared
+      
+      for (predictor in predictors) {
+        match_idx <- grep(paste0("^", predictor), model_tidy$term)
+        if(length(match_idx) > 0) {
+          std_est <- std_params$Std_Coef[grep(paste0("^", predictor), std_params$Parameter)]
+          out[[paste(output, predictor, sep = "_")]] <- model_tidy[match_idx, ] %>%
+            mutate(response_variable = output, predictor_variable = predictor, std.estimate = std_est[1], adj_r2 = adj_r2_val) %>%
+            select(response_variable, predictor_variable, estimate, std.error, statistic, std.estimate, adj_r2, p.value)
+        }
+      }
+    } else {
+      # Bivariate loop
+      for (predictor in predictors) {
+        
+        # Fit Model
+        formula_mod <- as.formula(paste(output, "~", predictor, covar_str))
+        model <- lm(formula_mod, data = data)
+        
+        # Extract Statistics
+        model_tidy <- broom::tidy(model)
+        match_idx  <- grep(paste0("^", predictor), model_tidy$term)
+        
+        if(length(match_idx) > 0) {
+          std_params <- parameters::standardize_parameters(model, method = "basic")
+          std_est    <- std_params$Std_Coef[grep(paste0("^", predictor), std_params$Parameter)]
+          adj_r2_val <- summary(model)$adj.r.squared
+          
+          # Store Results
+          out[[paste(output, predictor, sep = "_")]] <-
+            model_tidy[match_idx, ] %>%
+            mutate(
+              response_variable  = output,
+              predictor_variable = predictor,
+              std.estimate = std_est[1],
+              adj_r2       = adj_r2_val
+            ) %>%
+            select(response_variable, predictor_variable,
+                   estimate, std.error, statistic,
+                   std.estimate, adj_r2, p.value)
+        }
+      }
+    }
+  }
+  
+  # Global Processing
+  res_df <- bind_rows(out) %>%
+    arrange(p.value) %>%
+    mutate(
+      p.adjusted = p.adjust(p.value, method = "BH"),
+      p_raw      = p.value,
+      p_adj_raw  = p.adjusted
+    )
+  
+  # Render Table
+  col_labels <- c("Response", "Predictor", "Estimate", "SE", "t", "Std β", "Adj. R²", "p", "p (adj)")
+  stat_cols  <- c("estimate", "std.error", "statistic", "std.estimate", "adj_r2")
+
+  res_df %>%
+    prepare_stats_for_display(stat_columns = stat_cols) %>%
+    select(response_variable, predictor_variable, all_of(stat_cols), p.value, p.adjusted) %>%
+    render_kable_theme(title = title, col_names = col_labels) %>%
+    print()
+  
+  return(invisible(res_df))
+}
+```
+
+# 2. Descriptive statistics
+
+## 2.1 Categorical baseline variables
+
+```{r}
+paged_categorical_summary <- function(data, exclude_columns = NULL) {
+  # Identify categorical variables
+  categorical_vars <- sapply(data, is.character) | sapply(data, is.factor)
+  if (!is.null(exclude_columns)) {
+    categorical_vars[names(categorical_vars) %in% exclude_columns] <- FALSE
+  }
+  
+  # Frequency and percentage tables
+  categorical_summary <- lapply(names(data)[categorical_vars], function(var) {
+    tbl <- as.data.frame(table(data[[var]], useNA = "ifany"))
+    colnames(tbl) <- c("Level", "Frequency")
+    tbl$Variable <- var
+    total <- sum(tbl$Frequency)
+    tbl$Percentage <- round((tbl$Frequency / total) * 100, 2)
+    tbl %>% select(Variable, Level, Frequency, Percentage)
+  }) %>% bind_rows()
+  
+  # Render table
+  categorical_summary %>%
+    render_kable_theme(
+      title = "Categorical Variables Summary", 
+      col_names = c("Variable", "Level", "Frequency", "Percentage")
+    ) %>%
+    column_spec(1, bold = TRUE) %>%
+    collapse_rows(columns = 1, valign = "middle")
+}
+
+paged_categorical_summary(
+  baseline_data,
+  exclude_columns = c("Id", "MSFsc", "PROMIS_SLP_DIST", "PROMIS_SLP_IMP", "psqi")  
+)
+```
+
+## 2.2 Numeric variables
+
+```{r}
+# Stats calculation 
+get_summary_stats <- function(df, vars) {
+  lapply(vars, function(var) {
+    vec <- df[[var]]
+    total <- length(vec)
+    na_count <- sum(is.na(vec))
+    na_pct <- (na_count / total) * 100
+    data.table(
+      Variable = var,
+      Count = total - na_count,
+      `Miss Count` = na_count,
+      `Miss %` = round(na_pct, 2),
+      Min = min(vec, na.rm = TRUE),
+      Max = max(vec, na.rm = TRUE),
+      `1st Quartile` = quantile(vec, 0.25, na.rm = TRUE),
+      `3rd Quartile` = quantile(vec, 0.75, na.rm = TRUE),
+      Median = median(vec, na.rm = TRUE),
+      Mean = mean(vec, na.rm = TRUE),
+      SD = sd(vec, na.rm = TRUE)
+    )
+  }) |> rbindlist()
+}
+
+# Generate summaries
+baseline_summary <- get_summary_stats(baseline_data, c("MSFsc", "PROMIS_SLP_DIST","PROMIS_SLP_IMP", "psqi"))
+baseline_summary[, Dataset := "Baseline"]
+
+photo_summary <- get_summary_stats(daily_covariates, "photoperiod")
+photo_summary[, Dataset := "Baseline"]
+
+fitbit_summary <- get_summary_stats(sleep_fitbit, c(fitbit_vars, "SRI"))
+fitbit_summary[, Dataset := "Fitbit"]
+
+diary_summary <- get_summary_stats(sleep_diary, diary_vars)
+diary_summary[, Dataset := "Sleep Diary"]
+
+perception_summary <- get_summary_stats(sleep_perception_data, perception_vars)
+perception_summary[, Dataset := "Sleep Perception"]
+
+light_day_summary <- get_summary_stats(light_daily_data, daily_light_vars_all)
+light_day_summary[, Dataset := "Daily Light Exposure"]
+
+light_week_summary <- get_summary_stats(light_weekly_data, weekly_light_vars)
+light_week_summary[, Dataset := "Weekly Light Exposure"]
+
+# Combine
+summary_stats_combined <- rbind(
+  baseline_summary, photo_summary, fitbit_summary, 
+  diary_summary, perception_summary, light_day_summary, 
+  light_week_summary, fill = TRUE
+)
+
+# Column order
+setcolorder(summary_stats_combined, 
+            c("Dataset", "Variable", "Count", "Miss Count", "Miss %", "Min", "Max", 
+              "1st Quartile", "3rd Quartile", "Median", "Mean", "SD"))
+
+col_labels <- c("Dataset", "Variable", "Count", "Miss Count", "Miss %", "Min", "Max", 
+                "1st Quartile", "3rd Quartile", "Median", "Mean", "SD")
+
+# Generate table
+summary_stats_combined %>%
+  mutate(across(where(is.numeric), ~round(.x, 2))) %>%
+  render_kable_theme(
+    title = "Numeric Variables Summary", 
+    col_names = col_labels
+  ) %>%
+  column_spec(1:2, bold = TRUE) %>%
+   collapse_rows(columns = 1, valign = "middle")
+
+# Clean up
+rm(baseline_summary, photo_summary, fitbit_summary, diary_summary, 
+   perception_summary, light_day_summary, light_week_summary, 
+   summary_stats_combined)
+```
+
+## 2.3 Number of days in the data
+
+```{r}
+fitbit_days <- sleep_fitbit %>%
+  distinct(Id, yday4) %>%
+  group_by(Id) %>%
+  summarize(n_fitbit_days = n(), .groups = "drop")
+
+light_days <- light_daily_data %>%
+  distinct(Id, yday4) %>%
+  group_by(Id) %>%
+  summarize(n_light_days = n(), .groups = "drop")
+
+matching_days <- light_daily_data %>%
+  inner_join(sleep_fitbit, by = c("Id", "yday4")) %>%
+  distinct(Id, yday4) %>%
+  group_by(Id) %>%
+  summarize(n_matching_days = n(), .groups = "drop")
+
+cat("Sample size:", length(unique(light_days$Id)), "\n")
+cat("Total observation days:\n")
+cat(" - Fitbit records     :", sum(fitbit_days$n_fitbit_days), "\n")
+cat(" - Light data records :", sum(light_days$n_light_days), "\n")
+cat(" - Matching light-sleep data records :", sum(matching_days$n_matching_days), "\n")
+cat("Fitbit days per Id:\n")
+cat(" - Fitbit mean days per Id :", round(mean(fitbit_days$n_fitbit_days), 2), "\n")
+cat(" - Fitbit SD days per Id :", round(sd(fitbit_days$n_fitbit_days), 2), "\n")
+cat(" - Fitbit min days per Id :", round(min(fitbit_days$n_fitbit_days), 2), "\n")
+cat(" - Fitbit max days per Id :", round(max(fitbit_days$n_fitbit_days), 2), "\n")
+cat("Light days per Id:\n")
+cat(" - Light mean days per Id :", round(mean(light_days$n_light_days), 2), "\n")
+cat(" - Light SD days per Id :", round(sd(light_days$n_light_days), 2), "\n")
+cat(" - Light min days per Id :", round(min(light_days$n_light_days), 2), "\n")
+cat(" - Light max days per Id :", round(max(light_days$n_light_days), 2), "\n")
+cat("Matching days (both Light & Fitbit):\n")
+cat(" - Matching mean days per Id :", round(mean(matching_days$n_matching_days), 2), "\n")
+cat(" - Matching SD days per Id :", round(sd(matching_days$n_matching_days), 2), "\n")
+cat(" - Matching min days per Id :", round(min(matching_days$n_matching_days), 2), "\n")
+cat(" - Matching max days per Id :", round(max(matching_days$n_matching_days), 2), "\n")
+rm(matching_days, fitbit_days, light_days)
+```
+## 2.4 Descriptive statistics by cohort
+
+```{r}
+# Subject mapping from raw data
+load("data/subject_mapping.RData")
+
+# Add cohort variable
+baseline_data <- baseline_data %>%
+  left_join(subject_mapping,
+            by = c("Id" = "consistent_id"))
+
+baseline_data <- baseline_data %>%
+  mutate(
+    Cohort = ifelse(grepl("^P2", original_id),
+                    "First Cohort",
+                    "Second Cohort")
+  )
+
+# Summary for categorical variables
+create_categorical_cohort_table_auto <- function(data, exclude_columns=NULL){
+  categorical_vars <- sapply(data, is.character) | sapply(data, is.factor)
+  if(!is.null(exclude_columns))
+    categorical_vars[names(categorical_vars) %in% exclude_columns] <- FALSE
+  categorical_vars["Cohort"] <- FALSE
+  
+  bind_rows(lapply(names(data)[categorical_vars], function(var){
+    data %>%
+      mutate(across(all_of(var), ~ifelse(is.na(.), "Missing", .))) %>%
+      group_by(Cohort, !!sym(var)) %>%
+      summarise(n=n(), .groups="drop") %>%
+      group_by(Cohort) %>%
+      mutate(pct=round(n/sum(n)*100,2),
+             value=paste0(n," (",pct,"%)")) %>%
+      select(Cohort, !!sym(var), value) %>%
+      pivot_wider(names_from=Cohort,
+                  values_from=value,
+                  values_fill="–") %>%
+      rename(Level=1) %>%
+      mutate(Variable=var) %>%
+      select(Variable, Level, `First Cohort`, `Second Cohort`)
+  }))
+}
+
+# Summary for numeric variables
+create_numeric_cohort_table_auto <- function(data, exclude_columns=NULL){
+  numeric_vars <- sapply(data, is.numeric)
+  if(!is.null(exclude_columns))
+    numeric_vars[names(numeric_vars) %in% exclude_columns] <- FALSE
+  numeric_vars["Cohort"] <- FALSE
+  
+  bind_rows(lapply(names(data)[numeric_vars], function(var){
+    data %>%
+      group_by(Cohort) %>%
+      summarise(
+        mean=mean(.data[[var]],na.rm=TRUE),
+        sd=sd(.data[[var]],na.rm=TRUE),
+        n=sum(!is.na(.data[[var]])),
+        .groups="drop"
+      ) %>%
+      mutate(value=ifelse(n==0,"–",
+                          paste0(formatC(mean,format="f",digits=2),
+                                 " ± ",
+                                 formatC(sd,format="f",digits=2)))) %>%
+      select(Cohort,value) %>%
+      pivot_wider(names_from=Cohort,
+                  values_from=value,
+                  values_fill="–") %>%
+      mutate(Variable=var,Level="Mean ± SD") %>%
+      select(Variable,Level,`First Cohort`,`Second Cohort`)
+  }))
+}
+
+
+# Generate table
+supp_cat <- create_categorical_cohort_table_auto(
+  baseline_data,
+  exclude_columns=c("Id","original_id","consistent_id",
+                    "MSFsc","PROMIS_SLP_DIST",
+                    "PROMIS_SLP_IMP","psqi","Cohort")
+)
+
+supp_num <- create_numeric_cohort_table_auto(
+  baseline_data,
+  exclude_columns=c("Id","original_id","consistent_id","Cohort")
+)
+
+supp_table8 <- bind_rows(supp_cat,supp_num)
+
+render_kable_theme(
+  supp_table8,
+  title="Sociodemographic and health variables by cohort",
+  col_names=c("Variable","Level","First Cohort","Second Cohort")
+) %>%
+  column_spec(1:4,extra_css="text-align:center;") %>%
+  collapse_rows(columns=1,valign="middle")
+
+rm(supp_num, supp_table8, supp_cat)
+```
+
+
+# 3. Associations between daily light exposure and objective sleep
+
+```{r, results='asis'}
+# Prepare Data
+# Inner join objective sleep, daily light and daily covarietes
+lday_sleep_fitbit <- sleep_fitbit %>%
+  inner_join(light_daily_data, by = c("Id", "yday4")) %>%
+  inner_join(daily_covariates, by = c("Id", "yday4"))
+
+
+
+# Run Analysis & Generate Table 
+# Runs the LMMs, applies BH correction, and renders the table
+model_results_tables$lday_fitbit_results <- run_lmm_report(
+  outputs = fitbit_vars, 
+  predictors = daily_light_vars, 
+  data = lday_sleep_fitbit,
+  title = "Objective Sleep vs Daily Light Exposure LMM (Random Intercept)"
+)
+```
+
+## 3.1 Adjusted for covarietes
+
+```{r, results='asis'}
+# Run Analysis & Generate Table 
+model_results_tables$lday_fitbit_adj_results <- run_lmm_report(
+  outputs = fitbit_vars, 
+  predictors = daily_light_vars, 
+  data = lday_sleep_fitbit,
+  covariates = c("weekend", "sex", "photoperiod", "MSFsc", "age"),
+  title = "Objective Sleep vs Daily Light Exposure LMM (Adjusted for Age, Sex, Photoperiod, MSFsc and Weekend)"
+)
+```
+
+# 4. Associations between weekly light exposure and objective sleep
+
+```{r, results='asis'}
+# Prepare Data
+# Aggregate objective sleep variables
+fitbit_aggregated <- sleep_fitbit %>%
+  group_by(Id) %>%
+  summarise(across(all_of(fitbit_vars), ~mean(.x, na.rm = TRUE))) %>%
+  ungroup() %>%
+  mutate(Id = as.character(Id))
+
+# Extract SRI separately
+sri_data <- sleep_fitbit %>%
+  select(Id, SRI) %>%
+  distinct() %>%
+  mutate(Id = as.character(Id))
+
+# Inner join aggregated objective sleep, SRI, weekly light and weekly covariates
+lweek_sleep_fitbit <- fitbit_aggregated %>% 
+  inner_join(sri_data, by = "Id") %>%
+  inner_join(light_weekly_data, by = "Id") %>%
+  inner_join(weekly_covariates, by = "Id")
+
+# Run Analysis & Generate Table 
+# Runs LM, applies BH correction, and renders the table
+model_results_tables$lweek_fitbit_results <- run_lm_report(
+  outputs = c(fitbit_vars, "SRI"),
+  predictors = weekly_light_vars,
+  data = lweek_sleep_fitbit,
+  title = "Objective Sleep vs Weekly Light Exposure LM"
+)
+```
+
+## 4.1 Adjusted for covarietes
+
+```{r, results='asis'}
+# Run Analysis & Generate Table 
+model_results_tables$lweek_fitbit_adj_results <- run_lm_report(
+  outputs = c(fitbit_vars, "SRI"),
+  predictors = weekly_light_vars,
+  data = lweek_sleep_fitbit,
+  covariates = c("sex", "photoperiod", "MSFsc", "age"),
+  title = "Objective Sleep vs Weekly Light Exposure LM (Adjusted for Age, Sex, Photoperiod, MSFsc)"
+)
+```
+
+# 5. Associations between sleep perception and objective sleep
+
+```{r, results='asis'}
+# Prepare Data
+# Inner join objective sleep, absolute sleep perception and daily covarietes
+fitbit_sperception <- sleep_fitbit %>% 
+  inner_join(sleep_perception_abs_data, by = c("Id", "yday4")) %>%
+  inner_join(daily_covariates, by = c("Id", "yday4"))
+
+# Run Analysis & Generate Table 
+model_results_tables$fitbit_sperception_results <- run_lmm_report(
+  outputs = fitbit_vars,          
+  predictors = perception_vars,      
+  data = fitbit_sperception,
+  title = "Objective Sleep vs Sleep Perception LMM (Random Intercept)"
+)
+```
+
+## 5.1 Adjusted for covarietes
+
+```{r, results='asis'}
+# Run Analysis & Generate Table 
+model_results_tables$fitbit_sperception_adj_results <- run_lmm_report(
+  outputs = fitbit_vars,          
+  predictors = perception_vars,      
+  data = fitbit_sperception,
+  covariates = c("weekend", "sex", "photoperiod", "MSFsc", "age"),
+  title = "Objective Sleep vs Sleep Perception LMM (Adjusted for Age, Sex, Photoperiod, MSFsc and Weekend)"
+)
+```
+
+# 6. Associations between daily light exposure and sleep perception
+
+```{r, results='asis'}
+# Prepare Data
+# Inner join absolute sleep perception, daily light and daily covarietes
+lday_sperception <-  sleep_perception_abs_data %>% 
+  inner_join(light_daily_data, by = c("Id", "yday4")) %>%
+  inner_join(daily_covariates, by = c("Id", "yday4"))
+
+# Run Analysis & Generate Table 
+model_results_tables$lday_sperception_results <- run_lmm_report(
+  outputs = perception_vars,       
+  predictors = daily_light_vars,     
+  data = lday_sperception,
+  title = "Sleep Perception vs Daily Light Exposure LMM (Random Intercept)"
+)
+```
+
+## 6.1 Adjusted for covarietes
+
+```{r, results='asis'}
+# Run Analysis & Generate Table 
+model_results_tables$lday_sperception_adj_results <- run_lmm_report(
+  outputs = perception_vars,       
+  predictors = daily_light_vars,     
+  data = lday_sperception,
+  covariates = c("weekend", "sex", "photoperiod", "MSFsc", "age"),
+  title = "Sleep Perception vs Daily Light Exposure LMM (Adjusted for Age, Sex, Photoperiod, MSFsc and Weekend)"
+)
+```
+
+# 7. Associations between weekly light exposure and sleep perception
+
+```{r, results='asis'}
+# Prepare Data
+# Aggregate absolute sleep perception variables
+sperception_aggregated <- sleep_perception_abs_data %>%
+  group_by(Id) %>%
+  summarise(across(all_of(perception_vars), ~mean(.x, na.rm = TRUE))) %>%
+  ungroup() %>%
+  mutate(Id = as.character(Id))
+
+# Inner join aggregated absolute sleep perception, weekly light and weekly covarietes
+lweek_sperception <- sperception_aggregated %>%
+  inner_join(light_weekly_data, by = "Id") %>%
+  inner_join(weekly_covariates, by = "Id")
+
+# Run Analysis & Generate Table 
+model_results_tables$lweek_sperception_results <- run_lm_report(
+  outputs = perception_vars,
+  predictors = weekly_light_vars,
+  data = lweek_sperception,
+  title = "Sleep Perception vs Weekly Light Exposure LM"
+)
+```
+
+## 7.1 Adjusted for covarietes
+
+```{r, results='asis'}
+# Run Analysis & Generate Table 
+model_results_tables$lweek_sperception_adj_results <- run_lm_report(
+  outputs = perception_vars,
+  predictors = weekly_light_vars,
+  data = lweek_sperception,
+  covariates = c("sex", "photoperiod", "MSFsc", "age"),
+  title = "Sleep Perception vs Weekly Light Exposure LM (Adjusted for Age, Sex, Photoperiod, MSFsc)"
+)
+```
+
+# 8. Associations between objective and subjective sleep
+
+```{r, results='asis'}
+# Prepare Data
+# Inner join objective and subjective sleep data
+fitbit_sleep_diary <- inner_join(
+  sleep_fitbit, sleep_diary,
+  by = c("Id", "yday4"),
+  suffix = c("_fitbit", "_diary")
+)
+
+# Resolve variable name conflicts
+conflict_vars    <- intersect(fitbit_vars, diary_vars)
+fitbit_only_vars <- setdiff(fitbit_vars, diary_vars)
+diary_only_vars  <- setdiff(diary_vars, fitbit_vars)
+
+# Final variable names with suffixes
+fitbit_vars_model <- c(paste0(conflict_vars, "_fitbit"), fitbit_only_vars)
+diary_vars_model  <- c(paste0(conflict_vars, "_diary"), diary_only_vars)
+
+# Run Analysis & Generate Table 
+model_results_tables$fitbit_diary <- run_lmm_report(
+  outputs = fitbit_vars_model,
+  predictors = diary_vars_model,  
+  data = fitbit_sleep_diary,
+  title = "Objective Sleep vs Subjective Sleep LMM (Random Intercept)"
+)
+```
+
+# 9. Associations between covarietes and objective sleep and light exposure
+
+## 9.1 Objective sleep
+
+```{r, results='asis'}
+# Run Analysis
+sleep_covar_results <- run_lmm_report(
+  outputs = fitbit_vars,
+  predictors = c("age", "sex", "weekend", "MSFsc", "photoperiod"),
+  data = lday_sleep_fitbit,
+  title = "Objective Sleep vs Covariates (LMM)",
+  multivariate = TRUE
+)
+
+# Additional Sleep Model (SRI, no weekend, LM)
+sleep_sri_results <- run_lm_report(
+  outputs = c("SRI"),
+  predictors = c("age", "sex", "MSFsc", "photoperiod"),
+  data = lweek_sleep_fitbit,
+  title = "SRI vs Covariates(LM)",
+  multivariate = TRUE
+)
+
+# Combine original sleep LMM + new sleep LM (SRI)
+model_results_tables$sleep_covar_results <- bind_rows(
+  sleep_covar_results,
+  sleep_sri_results
+)
+
+# Generate combined table
+model_results_tables$sleep_covar_results %>%
+  prepare_stats_for_display(stat_columns = "estimate") %>%
+  mutate(
+    predictor_base = case_when(
+      str_detect(predictor_variable, "age") ~ "age",
+      str_detect(predictor_variable, "sex") ~ "sex",
+      str_detect(predictor_variable, "weekend") ~ "weekend",
+      str_detect(predictor_variable, "MSFsc") ~ "MSFsc",
+      str_detect(predictor_variable, "photoperiod") ~ "photoperiod",
+      TRUE ~ predictor_variable
+    ),
+    cell_text = paste0("Estimate: ", estimate, "<br>p (adj) = ", p.adjusted)
+  ) %>%
+  select(response_variable, predictor_base, cell_text) %>%
+  filter(predictor_base %in% c("age", "sex", "weekend", "MSFsc", "photoperiod")) %>%
+  pivot_wider(names_from = predictor_base, values_from = cell_text) %>%
+  select(
+    response_variable,
+    age,
+    sex,
+    weekend,
+    MSFsc,
+    photoperiod
+  ) %>%
+  mutate(across(everything(), ~replace_na(as.character(.x), "-"))) %>%
+  render_kable_theme(
+    title = "Objective Sleep vs Covariates (LMM & LM with SRI)",
+    col_names = c(
+      "Response",
+      "Age<br>(Over 30 - Below 30)",
+      "Sex<br>(Male - Female)",
+      "Day Type<br>(Weekday - Weekend)",
+      "MSFsc",
+      "Photoperiod"
+    )
+  )
+```
+
+## 9.2 Light exposure
+
+```{r, results='asis'}
+# Run Analyses
+# Daily light 
+daily_light_results <- run_lmm_report(
+    outputs = daily_light_vars,
+    predictors = c("age", "sex", "weekend", "MSFsc", "photoperiod"),
+    data = lday_sleep_fitbit,
+    title = "Daily Light vs Covarietes LMM",
+    multivariate = TRUE
+  )
+  
+# Weekly light 
+weekly_light_results <- run_lm_report(
+    outputs = c("IS", "IV", "M10","L5"),
+    predictors = c("age", "sex", "MSFsc", "photoperiod"),
+    data = lweek_sleep_fitbit,
+    title = "Weekly Light Exposure vs Covarietes LM",
+    multivariate = TRUE
+  )
+
+
+# Combine results
+model_results_tables$light_covar_results <- bind_rows(
+  daily_light_results, 
+  weekly_light_results
+)
+
+# Generate table 
+model_results_tables$light_covar_results %>%
+  prepare_stats_for_display(stat_columns = "estimate") %>%
+  mutate(
+    predictor_base = case_when(
+      str_detect(predictor_variable, "age") ~ "age",
+      str_detect(predictor_variable, "sex") ~ "sex",
+      str_detect(predictor_variable, "weekend") ~ "weekend",
+      str_detect(predictor_variable, "MSFsc") ~ "MSFsc",
+      str_detect(predictor_variable, "photoperiod") ~ "photoperiod",
+      TRUE ~ predictor_variable
+    ),
+    cell_text = paste0("Est: ", estimate, "<br>p(adj) = ", p.adjusted)
+  ) %>%
+  select(response_variable, predictor_base, cell_text) %>%
+  filter(predictor_base %in% c("age", "sex", "weekend", "MSFsc", "photoperiod")) %>%
+  pivot_wider(names_from = predictor_base, values_from = cell_text) %>%
+  select(response_variable, age, sex, weekend, MSFsc, photoperiod) %>% 
+  mutate(across(everything(), ~replace_na(as.character(.x), "-"))) %>%
+  render_kable_theme(
+    title = "Light Exposure vs Covariates (Daily LMM & Weekly LM)",
+    col_names = c("Response", 
+                  "Age<br>(Over 30 - Below 30)", 
+                  "Sex<br>(Male - Female)", 
+                  "Day Type<br>(Weekday - Weekend)", 
+                  "MSFsc",
+                  "Photoperiod")
+  )
+
+# Save final results 
+save(model_results_tables, file = 'figures/model_results_tables.RData')
+```
